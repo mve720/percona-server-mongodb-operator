@@ -569,6 +569,45 @@ func mongoInitAdminUser(user, pwd string) string {
 		"})'", strings.ReplaceAll(user, "'", `'"'"'`), strings.ReplaceAll(pwd, "'", `'"'"'`))
 }
 
+// createUserAdmin creates the admin user via Localhost Exception.
+// If the Localhost Exception is already exhausted (createUser fails with "requires authentication"),
+// it verifies via authenticated ping that the user exists.
+// Returns nil if user creation succeeds or user already exists and can authenticate.
+func (r *ReconcilePerconaServerMongoDB) createUserAdmin(ctx context.Context, pod *corev1.Pod, mongoCmd string, userAdmin psmdb.Credentials) error {
+	log := logf.FromContext(ctx)
+
+	var errb, outb bytes.Buffer
+
+	// Step 1: Attempt createUser via Localhost Exception
+	cmd := []string{"sh", "-c", fmt.Sprintf("%s --eval %s", mongoCmd, mongoInitAdminUser(userAdmin.Username, userAdmin.Password))}
+	err := r.clientcmd.Exec(ctx, pod, "mongod", cmd, nil, &outb, &errb, false)
+	if err == nil {
+		return nil
+	}
+
+	// Check if error is due to Localhost Exception already being exhausted
+	output := outb.String() + errb.String()
+	if !strings.Contains(output, "requires authentication") && !strings.Contains(output, "already exists") {
+		return fmt.Errorf("exec add admin user: %v / %s / %s", err, outb.String(), errb.String())
+	}
+
+	// Localhost Exception exhausted - verify user exists via authenticated ping
+	escapedUser := strings.ReplaceAll(userAdmin.Username, "'", `'"'"'`)
+	escapedPwd := strings.ReplaceAll(userAdmin.Password, "'", `'"'"'`)
+
+	pingCmd := []string{"sh", "-c", fmt.Sprintf("%s --quiet -u '%s' -p '%s' --authenticationDatabase admin --eval 'db.getSiblingDB(\"admin\").runCommand({ ping: 1 }).ok'", mongoCmd, escapedUser, escapedPwd)}
+	var pingErrb, pingOutb bytes.Buffer
+	pingErr := r.clientcmd.Exec(ctx, pod, "mongod", pingCmd, nil, &pingOutb, &pingErrb, false)
+	if pingErr != nil {
+		// Ping failed - user creation truly failed
+		return fmt.Errorf("exec add admin user: %v / %s / %s", err, output, pingErrb.String())
+	}
+
+	// User exists and can authenticate
+	log.Info("user admin already exists, skipping creation", "pod", pod.Name, "user", userAdmin.Username)
+	return nil
+}
+
 func (r *ReconcilePerconaServerMongoDB) removeRSFromShard(ctx context.Context, cr *api.PerconaServerMongoDB, rsName string) error {
 	log := logf.FromContext(ctx)
 
@@ -761,12 +800,9 @@ func (r *ReconcilePerconaServerMongoDB) handleReplsetInit(ctx context.Context, c
 			return nil, nil, errors.Wrap(err, "failed to get userAdmin credentials")
 		}
 
-		cmd[2] = fmt.Sprintf(`%s --eval %s`, mongoCmd, mongoInitAdminUser(userAdmin.Username, userAdmin.Password))
-		errb.Reset()
-		outb.Reset()
-		err = r.clientcmd.Exec(ctx, &pod, "mongod", cmd, nil, &outb, &errb, false)
+		err = r.createUserAdmin(ctx, &pod, mongoCmd, userAdmin)
 		if err != nil {
-			return nil, nil, fmt.Errorf("exec add admin user: %v / %s / %s", err, outb.String(), errb.String())
+			return nil, nil, err
 		}
 		log.Info("user admin created", "replset", replsetName, "pod", pod.Name, "user", api.RoleUserAdmin)
 

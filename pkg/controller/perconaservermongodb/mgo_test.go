@@ -1,11 +1,17 @@
 package perconaservermongodb
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	api "github.com/percona/percona-server-mongodb-operator/pkg/apis/psmdb/v1"
+	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb"
 	"github.com/percona/percona-server-mongodb-operator/pkg/psmdb/mongo"
 )
 
@@ -129,6 +135,54 @@ func TestGetRoles(t *testing.T) {
 			assert.Equal(t, tt.expected, actual)
 		})
 	}
+}
+
+// TestCreateUserAdmin_RequiresAuthThenPingOk prueft den idempotenten Erfolg:
+// createUser schlaegt mit "requires authentication" fehl (Localhost-Exception bereits verbraucht),
+// aber der anschliessende authentifizierte Verifikations-Ping gelingt -> nil erwartet.
+func TestCreateUserAdmin_RequiresAuthThenPingOk(t *testing.T) {
+	// Arrange
+	callCount := 0
+	mock := &mockClientCmd{
+		execFunc: func(ctx context.Context, pod *corev1.Pod, containerName string, command []string, stdin io.Reader, stdout, stderr io.Writer, tty bool) error {
+			callCount++
+			switch callCount {
+			case 1:
+				// 1. Exec: createUser via Localhost-Exception - schlaegt fehl
+				if stderr != nil {
+					_, _ = stderr.Write([]byte("MongoServerError: Command createUser requires authentication"))
+				}
+				return fmt.Errorf("exit code 1")
+			case 2:
+				// 2. Exec: authentifizierter Verifikations-Ping - gelingt
+				return nil
+			default:
+				t.Errorf("unexpected Exec call #%d", callCount)
+				return fmt.Errorf("unexpected call")
+			}
+		},
+	}
+
+	r := &ReconcilePerconaServerMongoDB{clientcmd: mock}
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-rs0-0",
+			Namespace: "default",
+		},
+	}
+
+	userAdmin := psmdb.Credentials{
+		Username: "userAdmin",
+		Password: "pass",
+	}
+
+	// Act
+	err := r.createUserAdmin(context.Background(), pod, "mongosh", userAdmin)
+
+	// Assert
+	assert.NoError(t, err, "createUserAdmin soll nil zurueckgeben wenn Ping nach 'requires authentication' gelingt")
+	assert.Equal(t, 2, callCount, "genau 2 Exec-Aufrufe erwartet (createUser + Verifikations-Ping)")
 }
 
 func TestCompareRoles(t *testing.T) {
